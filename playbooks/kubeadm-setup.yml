@@ -1,0 +1,210 @@
+- name: Instalar componentes do Kubernetes via kubeadm (v1.33)
+  hosts: kubernetes
+  become: yes
+  gather_facts: yes
+
+  tasks:
+    - name: Carregar módulo br_netfilter
+      modprobe:
+        name: br_netfilter
+        state: present
+
+    - name: Garantir carregamento do módulo br_netfilter no boot
+      lineinfile:
+        path: /etc/modules-load.d/k8s.conf
+        line: br_netfilter
+        create: yes
+
+    - name: Configurar net.bridge.bridge-nf-call-iptables para 1
+      sysctl:
+        name: net.bridge.bridge-nf-call-iptables
+        value: 1
+        state: present
+        reload: yes
+
+    - name: Configurar net.bridge.bridge-nf-call-ip6tables para 1
+      sysctl:
+        name: net.bridge.bridge-nf-call-ip6tables
+        value: 1
+        state: present
+        reload: yes
+
+    - name: Remover listas antigas do Kubernetes (kubernetes-xenial)
+      file:
+        path: /etc/apt/sources.list.d/kubernetes.list
+        state: absent
+
+    - name: Remover outras listas do Kubernetes e keyrings antigos
+      shell: |
+        rm -f /etc/apt/sources.list.d/kubernetes-*.list
+        rm -f /usr/share/keyrings/kubernetes*.gpg
+      args:
+        executable: /bin/bash
+      ignore_errors: yes
+
+    - name: Atualizar cache apt pós-limpeza
+      apt:
+        update_cache: yes
+
+    - name: Desabilitar swap (requisito do kubeadm)
+      command: swapoff -a
+
+    - name: Remover swap do fstab (persistente)
+      replace:
+        path: /etc/fstab
+        regexp: '(^.*swap.*$)'
+        replace: '# \1'
+
+    - name: Instalar dependências básicas
+      apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gpg
+          - lsb-release
+        state: present
+        update_cache: yes
+
+    - name: Criar diretório para keyrings (se não existir)
+      file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: '0755'
+
+    - name: Baixar chave GPG oficial v1.33 desde pkgs.k8s.io
+      shell: |
+        curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.33/deb/Release.key |
+        gpg --dearmor |
+        tee /etc/apt/keyrings/kubernetes-apt-keyring.gpg > /dev/null
+      args:
+        executable: /bin/bash
+
+    - name: Adicionar repositório oficial Kubernetes v1.33
+      shell: |
+        echo 'deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.33/deb/ /' > /etc/apt/sources.list.d/kubernetes.list
+      args:
+        executable: /bin/bash
+
+    - name: Atualizar cache do apt (com repositório novo)
+      apt:
+        update_cache: yes
+
+    - name: Instalar containerd
+      apt:
+        name: containerd
+        state: present
+
+    - name: Garantir que o containerd esteja em execução
+      systemd:
+        name: containerd
+        state: started
+        enabled: yes
+
+    - name: Garantir que o diretório /etc/containerd exista
+      file:
+        path: /etc/containerd
+        state: directory
+        mode: '0755'
+
+    - name: Gerar configuração default do containerd
+      shell: containerd config default > /etc/containerd/config.toml
+      args:
+        creates: /etc/containerd/config.toml
+        executable: /bin/bash
+
+    - name: Verificar se o arquivo /etc/containerd/config.toml foi criado
+      stat:
+        path: /etc/containerd/config.toml
+      register: containerd_config
+
+    - name: Falhar se o arquivo config.toml não existir
+      fail:
+        msg: "/etc/containerd/config.toml não foi criado! Verifique a instalação do containerd."
+      when: not containerd_config.stat.exists
+
+    - name: Configurar driver de cgroup do containerd para systemd
+      replace:
+        path: /etc/containerd/config.toml
+        regexp: '(\s*)SystemdCgroup = false'
+        replace: '\1SystemdCgroup = true'
+
+    - name: Reiniciar containerd após configuração
+      systemd:
+        name: containerd
+        state: restarted
+        enabled: yes
+
+    - name: Verificar se o socket do containerd existe
+      stat:
+        path: /run/containerd/containerd.sock
+      register: containerd_socket
+
+    - name: Exibir erro se o socket do containerd não foi encontrado
+      debug:
+        msg: "Erro: O socket do containerd não foi encontrado! Verifique a instalação do containerd."
+      when: not containerd_socket.stat.exists
+
+    - name: Habilitar IP forwarding (IPv4)
+      command: sysctl -w net.ipv4.ip_forward=1
+
+    - name: Tornar a configuração de IP forwarding persistente
+      lineinfile:
+        path: /etc/sysctl.conf
+        regexp: '^net.ipv4.ip_forward'
+        line: 'net.ipv4.ip_forward = 1'
+        state: present
+
+    - name: Aplicar alterações de sysctl
+      command: sysctl -p
+
+    - name: Instalar kubelet, kubeadm e kubectl (v1.33)
+      apt:
+        name:
+          - kubelet
+          - kubeadm
+          - kubectl
+        state: present
+
+    - name: Bloquear versões dos pacotes (hold)
+      command: apt-mark hold kubelet kubeadm kubectl
+
+    - name: Habilitar e iniciar kubelet
+      systemd:
+        name: kubelet
+        enabled: yes
+        state: started
+
+    - name: Inicializar cluster com kubeadm no master
+      command: kubeadm init --pod-network-cidr=10.244.0.0/16 --apiserver-advertise-address=192.168.18.150
+      when: inventory_hostname == groups['kubernetes'][0]
+      register: kubeadm_init
+      failed_when: "'already exists' not in kubeadm_init.stderr and kubeadm_init.rc != 0"
+
+    - name: Baixar o arquivo oficial do Flannel (última versão estável)
+      get_url:
+        url: https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml
+        dest: /tmp/kube-flannel.yml
+        mode: '0644'
+      when: inventory_hostname == groups['kubernetes'][0]
+
+    - name: Aplicar a configuração da rede Flannel no cluster
+      command: kubectl apply -f /tmp/kube-flannel.yml
+      when: inventory_hostname == groups['kubernetes'][0]
+
+- name: Configurar kubeconfig para usuário atual via script no master
+  hosts: manager
+  become: yes
+  gather_facts: yes
+
+  tasks:
+    - name: Copiar script setup-kubeconfig.sh para o nó remoto
+      copy:
+        src: setup-kubeconfig.sh
+        dest: /tmp/setup-kubeconfig.sh
+        mode: '0755'
+
+    - name: Executar script setup-kubeconfig.sh
+      command: /tmp/setup-kubeconfig.sh
+      environment:
+        HOME: "/home/{{ ansible_user }}"

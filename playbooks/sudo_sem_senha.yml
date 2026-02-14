@@ -1,0 +1,13 @@
+- name: Configurar sudo para não pedir senha para grupo sudo
+  hosts: all
+  become: yes
+  gather_facts: no
+
+  tasks:
+    - name: Permitir sudo sem senha para grupo sudo
+      lineinfile:
+        path: /etc/sudoers
+        state: present
+        regexp: '^%sudo'
+        line: '%sudo ALL=(ALL) NOPASSWD: ALL'
+        validate: '/usr/sbin/visudo -cf %s'
